@@ -5,6 +5,7 @@ const chatSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: "User",
     required: true,
+    index: true,
   },
   sender: {
     type: String,
@@ -18,7 +19,10 @@ const chatSchema = new mongoose.Schema({
   timestamp: {
     type: Date,
     default: Date.now,
+    index: true,
   },
 });
+
+chatSchema.index({ user: 1, timestamp: 1 });
 
 module.exports = mongoose.model("Chat", chatSchema);

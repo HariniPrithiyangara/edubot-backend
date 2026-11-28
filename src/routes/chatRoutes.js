@@ -1,27 +1,30 @@
 const express = require("express");
-const router = express.Router();
-const multer = require("multer");
-const path = require("path");
 const {
   chatWithMistral,
   getChatHistory,
+  clearChatHistory,
   imageQuestionHandler,
   pdfQuestionHandler,
 } = require("../controllers/chatController");
 const { protect } = require("../middleware/authMiddleware");
+const { createUploadMiddleware } = require("../middleware/uploadMiddleware");
 
-// 💾 Storage Engine
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, "uploads/"),
-  filename: (req, file, cb) => cb(null, Date.now() + path.extname(file.originalname)),
+const router = express.Router();
+
+const imageUpload = createUploadMiddleware({
+  allowedMimeTypes: ["image/*"],
+  maxSizeBytes: 10 * 1024 * 1024,
 });
 
-const upload = multer({ storage });
+const pdfUpload = createUploadMiddleware({
+  allowedMimeTypes: ["application/pdf"],
+  maxSizeBytes: 10 * 1024 * 1024,
+});
 
-// ✅ Routes
 router.post("/", protect, chatWithMistral);
 router.get("/history", protect, getChatHistory);
-router.post("/image", protect, upload.single("image"), imageQuestionHandler);
-router.post("/pdf", protect, upload.single("pdf"), pdfQuestionHandler);
+router.delete("/history", protect, clearChatHistory);
+router.post("/image", protect, imageUpload.single("image"), imageQuestionHandler);
+router.post("/pdf", protect, pdfUpload.single("pdf"), pdfQuestionHandler);
 
 module.exports = router;

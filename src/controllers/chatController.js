@@ -1,95 +1,125 @@
-const axios = require("axios");
-const Chat = require("../models/chatModel");
-const FormData = require("form-data");
 const fs = require("fs");
-const path = require("path");
 const pdfParse = require("pdf-parse");
+const Chat = require("../models/chatModel");
+const { generateTutorReply, streamTutorReply } = require("../services/aiService");
+const { extractTextFromImage } = require("../services/ocrService");
+const { removeFileQuietly } = require("../middleware/uploadMiddleware");
 
-// ✅ Text-based Chat with Mistral
+const HISTORY_CONTEXT_LIMIT = 8;
+const MAX_PDF_PROMPT_CHARS = 4000;
+
+/**
+ * SSE streaming chat – tokens appear in real-time on the frontend.
+ * Falls back to non-streaming if something goes wrong setting up SSE.
+ */
 const chatWithMistral = async (req, res) => {
-  const { text, subject = "general" } = req.body;
+  const text = req.body.text?.trim();
+  const subject = req.body.subject?.trim() || "general";
 
-  if (!process.env.OPENROUTER_API_KEY) {
-    console.error("❌ Missing OPENROUTER_API_KEY environment variable. Cannot call AI.");
-    return res.status(500).json({ botReply: "⚠️ Developer Error: AI connection not configured." });
+  if (!text) {
+    return res.status(400).json({ message: "Message text is required." });
   }
 
   try {
-    await Chat.create({ user: req.user.id, sender: "user", message: `[${subject}] ${text}` });
+    const recentChats = await Chat.find({ user: req.user.id })
+      .sort({ timestamp: -1 })
+      .limit(HISTORY_CONTEXT_LIMIT)
+      .lean();
+    const history = recentChats.reverse();
 
-    const response = await axios.post(
-      "https://openrouter.ai/api/v1/chat/completions",
-      {
-        model: "openrouter/free",
-        messages: [
-          {
-            role: "system",
-            content: `You are EduBot, a helpful AI tutor for subject: ${subject}`,
-          },
-          { role: "user", content: text },
-        ],
-      },
-      {
-        headers: {
-          Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-          "Content-Type": "application/json",
-        },
+    // Save user message immediately (don't block on AI)
+    Chat.create({
+      user: req.user.id,
+      sender: "user",
+      message: `[${subject}] ${text}`,
+    }).catch(() => {});
+
+    // Check if client wants streaming
+    const wantsStream = req.headers.accept === "text/event-stream";
+
+    if (wantsStream) {
+      // Set SSE headers
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+
+      const fullReply = await streamTutorReply({
+        prompt: text,
+        subject,
+        history,
+        res,
+      });
+
+      // Save bot reply to DB (non-blocking)
+      if (fullReply) {
+        Chat.create({
+          user: req.user.id,
+          sender: "bot",
+          message: fullReply,
+        }).catch(() => {});
       }
-    );
-
-    const botReply = response.data.choices?.[0]?.message?.content || "No response from AI.";
-
-    await Chat.create({ user: req.user.id, sender: "bot", message: botReply });
-
-    res.json({ botReply });
-  } catch (error) {
-    res.status(200).json({ botReply: "⚠️ AI is currently busy or rate-limited. Please try again in 10-15 seconds." });
-  }
-};
-
-// ✅ Chat History
-const getChatHistory = async (req, res) => {
-  try {
-    const chats = await Chat.find({ user: req.user.id }).sort({ timestamp: 1 });
-    res.json(chats);
-  } catch (error) {
-    console.error("❌ getChatHistory error:", error.message);
-    res.status(500).json({ message: "Failed to load chat history." });
-  }
-};
-
-// ✅ Image Upload → OCR → AI (with subject)
-const imageQuestionHandler = async (req, res) => {
-  try {
-    const imagePath = req.file.path;
-    const subject = req.body.subject || "general";
-
-    if (!process.env.OCR_API_KEY) {
-      console.error("❌ Missing OCR_API_KEY environment variable.");
-      return res.status(500).json({ message: "⚠️ OCR service is not configured." });
+      return;
     }
 
-    if (!process.env.OPENROUTER_API_KEY) {
-      console.error("❌ Missing OPENROUTER_API_KEY environment variable. Cannot call AI.");
-      return res.status(500).json({ message: "⚠️ Developer Error: AI connection not configured." });
-    }
-
-    const form = new FormData();
-    form.append("file", fs.createReadStream(imagePath));
-    form.append("OCREngine", "2");
-    form.append("language", "eng");
-
-    const ocrResponse = await axios.post("https://api.ocr.space/parse/image", form, {
-      headers: {
-        apikey: process.env.OCR_API_KEY,
-        ...form.getHeaders(),
-      },
+    // Non-streaming fallback
+    const botReply = await generateTutorReply({
+      prompt: text,
+      subject,
+      history,
     });
 
-    const parsedText = ocrResponse.data?.ParsedResults?.[0]?.ParsedText?.trim();
+    await Chat.create({
+      user: req.user.id,
+      sender: "bot",
+      message: botReply,
+    });
 
+    return res.json({ botReply });
+  } catch (error) {
+    console.error("chatWithMistral error:", error.message);
+    const status = error.statusCode || 502;
+    if (!res.headersSent) {
+      return res.status(status).json({
+        message: error.message || "AI service is temporarily unavailable.",
+        botReply: "AI is currently busy or unavailable. Please try again in a few seconds.",
+      });
+    }
+  }
+};
+
+const getChatHistory = async (req, res, next) => {
+  try {
+    const chats = await Chat.find({ user: req.user.id }).sort({ timestamp: 1 }).lean();
+    return res.json(chats);
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const clearChatHistory = async (req, res, next) => {
+  try {
+    await Chat.deleteMany({ user: req.user.id });
+    return res.json({ message: "Chat history cleared" });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const imageQuestionHandler = async (req, res) => {
+  const imagePath = req.file?.path;
+  if (!imagePath) {
+    return res.status(400).json({ message: "Please attach an image file." });
+  }
+
+  const subject = req.body.subject?.trim() || "general";
+
+  try {
+    const parsedText = await extractTextFromImage(imagePath);
     if (!parsedText) {
-      return res.status(400).json({ message: "❌ No readable text in image." });
+      return res.status(400).json({ message: "No readable text found in the uploaded image." });
     }
 
     await Chat.create({
@@ -98,96 +128,81 @@ const imageQuestionHandler = async (req, res) => {
       message: `[Image - ${subject}]: ${parsedText}`,
     });
 
-    const aiResponse = await axios.post(
-      "https://openrouter.ai/api/v1/chat/completions",
-      {
-        model: "openrouter/free",
-        messages: [
-          {
-            role: "system",
-            content: `You are EduBot, a helpful AI tutor for subject: ${subject}`,
-          },
-          { role: "user", content: parsedText },
-        ],
-      },
-      {
-        headers: {
-          Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-      }
-    );
+    const botReply = await generateTutorReply({
+      prompt: parsedText,
+      subject,
+    });
 
-    const botReply = aiResponse.data.choices?.[0]?.message?.content || "No AI reply.";
+    await Chat.create({
+      user: req.user.id,
+      sender: "bot",
+      message: botReply,
+    });
 
-    await Chat.create({ user: req.user.id, sender: "bot", message: botReply });
-
-    fs.unlink(imagePath, () => {});
-    res.json({ botReply });
+    return res.json({ botReply });
   } catch (error) {
-    res.status(200).json({ botReply: "⚠️ AI is currently busy with images. Please try again later." });
+    console.error("imageQuestionHandler error:", error.message);
+    const status = error.statusCode || 502;
+    return res.status(status).json({
+      message: error.message || "Failed to analyze image.",
+      botReply: "Unable to process the image right now. Please try again shortly.",
+    });
+  } finally {
+    await removeFileQuietly(imagePath);
   }
 };
 
-// ✅ PDF Upload → Extract Text → AI (with subject)
 const pdfQuestionHandler = async (req, res) => {
+  const pdfPath = req.file?.path;
+  if (!pdfPath) {
+    return res.status(400).json({ message: "Please attach a PDF file." });
+  }
+
+  const subject = req.body.subject?.trim() || "general";
+
   try {
-    const pdfPath = req.file.path;
-    const subject = req.body.subject || "general";
-
-    if (!process.env.OPENROUTER_API_KEY) {
-      console.error("❌ Missing OPENROUTER_API_KEY environment variable. Cannot call AI.");
-      return res.status(500).json({ message: "⚠️ Developer Error: AI connection not configured." });
-    }
-
-    const fileData = fs.readFileSync(pdfPath);
+    const fileData = await fs.promises.readFile(pdfPath);
     const pdfData = await pdfParse(fileData);
-    const parsedText = pdfData.text.trim();
+    const parsedText = pdfData.text?.trim() || "";
 
     if (!parsedText) {
-      return res.status(400).json({ message: "❌ No text found in PDF." });
+      return res.status(400).json({ message: "No extractable text found in PDF." });
     }
 
     await Chat.create({
       user: req.user.id,
       sender: "user",
-      message: `[PDF - ${subject}]: ${parsedText.slice(0, 1000)}...`,
+      message: `[PDF - ${subject}]: ${parsedText.slice(0, 1000)}${parsedText.length > 1000 ? "..." : ""}`,
     });
 
-    const aiResponse = await axios.post(
-      "https://openrouter.ai/api/v1/chat/completions",
-      {
-        model: "openrouter/free",
-        messages: [
-          {
-            role: "system",
-            content: `You are EduBot, a helpful AI tutor for subject: ${subject}`,
-          },
-          { role: "user", content: parsedText.slice(0, 4000) },
-        ],
-      },
-      {
-        headers: {
-          Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-      }
-    );
+    const botReply = await generateTutorReply({
+      prompt: parsedText.slice(0, MAX_PDF_PROMPT_CHARS),
+      subject,
+    });
 
-    const botReply = aiResponse.data.choices?.[0]?.message?.content || "No AI reply.";
+    await Chat.create({
+      user: req.user.id,
+      sender: "bot",
+      message: botReply,
+    });
 
-    await Chat.create({ user: req.user.id, sender: "bot", message: botReply });
-
-    fs.unlink(pdfPath, () => {});
-    res.json({ botReply });
+    return res.json({ botReply });
   } catch (error) {
-    res.status(200).json({ botReply: "⚠️ AI is currently processing too many PDFs. Please try again in a moment." });
+    console.error("pdfQuestionHandler error:", error.message);
+    const status = error.statusCode || 502;
+    return res.status(status).json({
+      message: error.message || "Failed to process PDF.",
+      botReply: "Unable to process the PDF right now. Please try again shortly.",
+    });
+  } finally {
+    await removeFileQuietly(pdfPath);
   }
 };
 
 module.exports = {
   chatWithMistral,
   getChatHistory,
+  clearChatHistory,
   imageQuestionHandler,
   pdfQuestionHandler,
 };

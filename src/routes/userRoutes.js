@@ -1,35 +1,23 @@
 const express = require("express");
-const router = express.Router();
-const multer = require("multer");
-const path = require("path");
-
 const { protect } = require("../middleware/authMiddleware");
+const { createUploadMiddleware } = require("../middleware/uploadMiddleware");
 const {
   updateProfile,
   changePassword,
   deleteAccount,
-  uploadAvatar
+  uploadAvatar,
 } = require("../controllers/userController");
 
-// Setup Multer for avatar upload
-const storage = multer.diskStorage({
-  destination: "uploads/",
-  filename: (req, file, cb) => {
-    cb(null, Date.now() + path.extname(file.originalname));
-  }
+const router = express.Router();
+
+const avatarUpload = createUploadMiddleware({
+  allowedMimeTypes: ["image/*"],
+  maxSizeBytes: 5 * 1024 * 1024,
 });
-const upload = multer({ storage });
 
-// 🔁 Update name, email, avatar (URL string)
 router.put("/update-profile", protect, updateProfile);
-
-// 🔐 Change password
 router.post("/change-password", protect, changePassword);
-
-// 🗑 Delete account
 router.delete("/delete-account", protect, deleteAccount);
-
-// 🖼 Upload avatar (file)
-router.post("/upload-avatar", protect, upload.single("avatar"), uploadAvatar);
+router.post("/upload-avatar", protect, avatarUpload.single("avatar"), uploadAvatar);
 
 module.exports = router;
