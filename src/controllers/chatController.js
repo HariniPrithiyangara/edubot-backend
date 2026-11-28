@@ -7,6 +7,31 @@ const { removeFileQuietly } = require("../middleware/uploadMiddleware");
 
 const HISTORY_CONTEXT_LIMIT = 8;
 const MAX_PDF_PROMPT_CHARS = 4000;
+const GREETINGS_REGEX = /^(hi|hello|hey|yo|sup|ok|okay|thanks|thank you|good morning|good evening)[!.\s]*$/i;
+
+const buildSessionFilter = (userId, sessionId) => {
+  if (!sessionId) return { user: userId };
+  if (sessionId === "default") {
+    return {
+      user: userId,
+      $or: [{ sessionId: "default" }, { sessionId: { $exists: false } }],
+    };
+  }
+  return { user: userId, sessionId };
+};
+
+const extractSessionTitle = (messages = []) => {
+  for (const msg of messages) {
+    if (msg.sender !== "user" || !msg.message) continue;
+    const cleaned = msg.message.replace(/^\[.*?\]\s*/, "").replace(/[#*`]/g, "").trim();
+    if (!cleaned || GREETINGS_REGEX.test(cleaned)) continue;
+    if (cleaned.split(/\s+/).length >= 2 || cleaned.length >= 10) {
+      const words = cleaned.split(/\s+/).slice(0, 5).join(" ");
+      return words.length > 36 ? `${words.slice(0, 36)}...` : words;
+    }
+  }
+  return "New Study Session";
+};
 
 /**
  * SSE streaming chat – tokens appear in real-time on the frontend.
@@ -15,13 +40,14 @@ const MAX_PDF_PROMPT_CHARS = 4000;
 const chatWithMistral = async (req, res) => {
   const text = req.body.text?.trim();
   const subject = req.body.subject?.trim() || "general";
+  const sessionId = req.body.sessionId?.trim() || "default";
 
   if (!text) {
     return res.status(400).json({ message: "Message text is required." });
   }
 
   try {
-    const recentChats = await Chat.find({ user: req.user.id })
+    const recentChats = await Chat.find(buildSessionFilter(req.user.id, sessionId))
       .sort({ timestamp: -1 })
       .limit(HISTORY_CONTEXT_LIMIT)
       .lean();
@@ -30,6 +56,7 @@ const chatWithMistral = async (req, res) => {
     // Save user message immediately (don't block on AI)
     Chat.create({
       user: req.user.id,
+      sessionId,
       sender: "user",
       message: `[${subject}] ${text}`,
     }).catch(() => {});
@@ -38,7 +65,6 @@ const chatWithMistral = async (req, res) => {
     const wantsStream = req.headers.accept === "text/event-stream";
 
     if (wantsStream) {
-      // Set SSE headers
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
@@ -53,10 +79,10 @@ const chatWithMistral = async (req, res) => {
         res,
       });
 
-      // Save bot reply to DB (non-blocking)
       if (fullReply) {
         Chat.create({
           user: req.user.id,
+          sessionId,
           sender: "bot",
           message: fullReply,
         }).catch(() => {});
@@ -73,6 +99,7 @@ const chatWithMistral = async (req, res) => {
 
     await Chat.create({
       user: req.user.id,
+      sessionId,
       sender: "bot",
       message: botReply,
     });
@@ -92,8 +119,54 @@ const chatWithMistral = async (req, res) => {
 
 const getChatHistory = async (req, res, next) => {
   try {
-    const chats = await Chat.find({ user: req.user.id }).sort({ timestamp: 1 }).lean();
+    const sessionId = req.query.sessionId?.trim();
+    const chats = await Chat.find(buildSessionFilter(req.user.id, sessionId))
+      .sort({ timestamp: 1 })
+      .lean();
     return res.json(chats);
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const getChatSessions = async (req, res, next) => {
+  try {
+    const chats = await Chat.find({ user: req.user.id })
+      .sort({ timestamp: 1 })
+      .lean();
+
+    const groups = new Map();
+    for (const chat of chats) {
+      const sid = chat.sessionId || "default";
+      if (!groups.has(sid)) {
+        groups.set(sid, []);
+      }
+      groups.get(sid).push(chat);
+    }
+
+    const sessions = Array.from(groups.entries())
+      .map(([sid, msgs]) => ({
+        sessionId: sid,
+        title: extractSessionTitle(msgs),
+        messageCount: msgs.length,
+        lastMessageAt: msgs[msgs.length - 1]?.timestamp || new Date(),
+      }))
+      .sort((a, b) => new Date(b.lastMessageAt) - new Date(a.lastMessageAt));
+
+    return res.json(sessions);
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const deleteChatSession = async (req, res, next) => {
+  try {
+    const sessionId = req.params.sessionId?.trim();
+    if (!sessionId) {
+      return res.status(400).json({ message: "Session ID is required." });
+    }
+    await Chat.deleteMany(buildSessionFilter(req.user.id, sessionId));
+    return res.json({ message: "Session deleted" });
   } catch (error) {
     return next(error);
   }
@@ -115,6 +188,7 @@ const imageQuestionHandler = async (req, res) => {
   }
 
   const subject = req.body.subject?.trim() || "general";
+  const sessionId = req.body.sessionId?.trim() || "default";
 
   try {
     const parsedText = await extractTextFromImage(imagePath);
@@ -124,6 +198,7 @@ const imageQuestionHandler = async (req, res) => {
 
     await Chat.create({
       user: req.user.id,
+      sessionId,
       sender: "user",
       message: `[Image - ${subject}]: ${parsedText}`,
     });
@@ -135,6 +210,7 @@ const imageQuestionHandler = async (req, res) => {
 
     await Chat.create({
       user: req.user.id,
+      sessionId,
       sender: "bot",
       message: botReply,
     });
@@ -159,6 +235,7 @@ const pdfQuestionHandler = async (req, res) => {
   }
 
   const subject = req.body.subject?.trim() || "general";
+  const sessionId = req.body.sessionId?.trim() || "default";
 
   try {
     const fileData = await fs.promises.readFile(pdfPath);
@@ -171,6 +248,7 @@ const pdfQuestionHandler = async (req, res) => {
 
     await Chat.create({
       user: req.user.id,
+      sessionId,
       sender: "user",
       message: `[PDF - ${subject}]: ${parsedText.slice(0, 1000)}${parsedText.length > 1000 ? "..." : ""}`,
     });
@@ -182,6 +260,7 @@ const pdfQuestionHandler = async (req, res) => {
 
     await Chat.create({
       user: req.user.id,
+      sessionId,
       sender: "bot",
       message: botReply,
     });
@@ -202,6 +281,8 @@ const pdfQuestionHandler = async (req, res) => {
 module.exports = {
   chatWithMistral,
   getChatHistory,
+  getChatSessions,
+  deleteChatSession,
   clearChatHistory,
   imageQuestionHandler,
   pdfQuestionHandler,

@@ -7,6 +7,11 @@ const chatSchema = new mongoose.Schema({
     required: true,
     index: true,
   },
+  sessionId: {
+    type: String,
+    default: "default",
+    index: true,
+  },
   sender: {
     type: String,
     enum: ["user", "bot"],
@@ -24,5 +29,6 @@ const chatSchema = new mongoose.Schema({
 });
 
 chatSchema.index({ user: 1, timestamp: 1 });
+chatSchema.index({ user: 1, sessionId: 1, timestamp: 1 });
 
 module.exports = mongoose.model("Chat", chatSchema);

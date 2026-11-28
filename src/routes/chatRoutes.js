@@ -2,6 +2,8 @@ const express = require("express");
 const {
   chatWithMistral,
   getChatHistory,
+  getChatSessions,
+  deleteChatSession,
   clearChatHistory,
   imageQuestionHandler,
   pdfQuestionHandler,
@@ -24,6 +26,8 @@ const pdfUpload = createUploadMiddleware({
 router.post("/", protect, chatWithMistral);
 router.get("/history", protect, getChatHistory);
 router.delete("/history", protect, clearChatHistory);
+router.get("/sessions", protect, getChatSessions);
+router.delete("/sessions/:sessionId", protect, deleteChatSession);
 router.post("/image", protect, imageUpload.single("image"), imageQuestionHandler);
 router.post("/pdf", protect, pdfUpload.single("pdf"), pdfQuestionHandler);
 
