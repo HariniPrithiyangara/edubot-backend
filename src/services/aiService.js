@@ -23,6 +23,7 @@ const buildSystemPrompt = (subject = "general") =>
 
 /** True when the error is a rate-limit, 404 deprecated model, server error, or network issue */
 const isFallbackableError = (err) => {
+  if (err?.isDailyQuotaLimit) return false;
   const status = err?.status || err?.statusCode || err?.response?.status;
   const code = err?.code || err?.cause?.code;
   return (
@@ -38,6 +39,29 @@ const isFallbackableError = (err) => {
     status === 429 ||
     (status >= 500 && status < 600)
   );
+};
+
+const parseHttpError = async (response) => {
+  let providerMessage = "";
+  try {
+    const errBody = await response.json?.();
+    providerMessage = errBody?.error?.message || errBody?.message || "";
+  } catch {
+    // ignore body parse errors
+  }
+
+  const isDailyQuotaLimit =
+    response.status === 429 && /free-models-per-day/i.test(providerMessage);
+
+  const message = isDailyQuotaLimit
+    ? "Daily AI free-tier limit reached (50 requests/day on OpenRouter). Please try again later, add OpenRouter credits, or use a fresh OPENROUTER_API_KEY."
+    : providerMessage || `Request failed with status code ${response.status}`;
+
+  const err = new Error(message);
+  err.status = response.status;
+  err.statusCode = response.status;
+  err.isDailyQuotaLimit = isDailyQuotaLimit;
+  return err;
 };
 
 const buildHeaders = (apiKey) => ({
@@ -101,9 +125,7 @@ const generateTutorReply = async ({ prompt, subject = "general", history = [] })
       });
 
       if (!response.ok) {
-        const err = new Error(`Request failed with status code ${response.status}`);
-        err.status = response.status;
-        throw err;
+        throw await parseHttpError(response);
       }
 
       const data = await response.json();
@@ -179,9 +201,7 @@ const streamTutorReply = async ({ prompt, subject = "general", history = [], res
       });
 
       if (!response.ok) {
-        const err = new Error(`Request failed with status code ${response.status}`);
-        err.status = response.status;
-        throw err;
+        throw await parseHttpError(response);
       }
 
       let accumulated = "";

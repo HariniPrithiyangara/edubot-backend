@@ -20,6 +20,13 @@ const buildSessionFilter = (userId, sessionId) => {
   return { user: userId, sessionId };
 };
 
+const loadSessionHistory = async (userId, sessionId) => {
+  const query = Chat.find(buildSessionFilter(userId, sessionId));
+  if (!query || typeof query.sort !== "function") return [];
+  const recentChats = await query.sort({ timestamp: -1 }).limit(HISTORY_CONTEXT_LIMIT).lean();
+  return Array.isArray(recentChats) ? recentChats.reverse() : [];
+};
+
 const extractSessionTitle = (messages = []) => {
   for (const msg of messages) {
     if (msg.sender !== "user" || !msg.message) continue;
@@ -47,11 +54,7 @@ const chatWithMistral = async (req, res) => {
   }
 
   try {
-    const recentChats = await Chat.find(buildSessionFilter(req.user.id, sessionId))
-      .sort({ timestamp: -1 })
-      .limit(HISTORY_CONTEXT_LIMIT)
-      .lean();
-    const history = recentChats.reverse();
+    const history = await loadSessionHistory(req.user.id, sessionId);
 
     // Save user message immediately (don't block on AI)
     Chat.create({
@@ -196,6 +199,8 @@ const imageQuestionHandler = async (req, res) => {
       return res.status(400).json({ message: "No readable text found in the uploaded image." });
     }
 
+    const history = await loadSessionHistory(req.user.id, sessionId);
+
     await Chat.create({
       user: req.user.id,
       sessionId,
@@ -204,8 +209,9 @@ const imageQuestionHandler = async (req, res) => {
     });
 
     const botReply = await generateTutorReply({
-      prompt: parsedText,
+      prompt: `Analyze and solve or explain the text extracted from this image:\n\n${parsedText}`,
       subject,
+      history,
     });
 
     await Chat.create({
@@ -246,6 +252,8 @@ const pdfQuestionHandler = async (req, res) => {
       return res.status(400).json({ message: "No extractable text found in PDF." });
     }
 
+    const history = await loadSessionHistory(req.user.id, sessionId);
+
     await Chat.create({
       user: req.user.id,
       sessionId,
@@ -254,8 +262,9 @@ const pdfQuestionHandler = async (req, res) => {
     });
 
     const botReply = await generateTutorReply({
-      prompt: parsedText.slice(0, MAX_PDF_PROMPT_CHARS),
+      prompt: `Analyze, summarize, or solve the questions/content in this uploaded PDF:\n\n${parsedText.slice(0, MAX_PDF_PROMPT_CHARS)}`,
       subject,
+      history,
     });
 
     await Chat.create({
