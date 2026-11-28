@@ -6,12 +6,11 @@ const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
  * Verified working free-tier models on OpenRouter.
  */
 const FREE_MODEL_CHAIN = [
-  "nvidia/nemotron-3.5-lightning:free",
-  "liquid/lfm-3-1.7b:free",
   "particle-ai/particle-1:free",
-  "recursive/flint-v1.0:free",
-  "google/gemma-4-31b-it:free",
+  "baidu/ernie-5.5-flash-preview:free",
   "google/gemma-4-26b-a4b-it:free",
+  "google/gemma-4-31b-it:free",
+  "nvidia/nemotron-3.5-lightning:free",
   "openrouter/free",
 ];
 
